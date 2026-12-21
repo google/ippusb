@@ -24,7 +24,7 @@ use crate::error::Error;
 use crate::error::Result;
 
 const USB_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
-const USB_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const USB_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn interface_contains_ippusb(interface: &rusb::Interface) -> bool {
     for descriptor in interface.descriptors() {

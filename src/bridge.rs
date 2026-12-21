@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
+use hyper::header::RETRY_AFTER;
 use hyper::http::StatusCode;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -17,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle as AsyncHandle;
 use tokio::sync::mpsc;
 
-use crate::device::{Connection, Device};
+use crate::device::{Connection, Device, USB_CLEANUP_TIMEOUT};
 use crate::error::Error;
 use crate::http::{handle_request, ResponseBody};
 
@@ -164,20 +165,41 @@ impl Bridge {
         }
     }
 
+    fn is_busy_error(err: &Error) -> bool {
+        matches!(
+            err,
+            Error::ClaimInterface(_, rusb::Error::Busy | rusb::Error::Timeout)
+                | Error::SetActiveConfig(rusb::Error::Busy | rusb::Error::Timeout)
+                | Error::SetAlternateSetting(_, rusb::Error::Busy | rusb::Error::Timeout)
+                | Error::DetachDrivers(_, rusb::Error::Busy | rusb::Error::Timeout)
+        )
+    }
+
+    fn connection_error_response(err: &Error) -> Response<ResponseBody> {
+        let body = Empty::<Bytes>::new().map_err(|e| match e {});
+        if Self::is_busy_error(err) {
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(
+                    RETRY_AFTER,
+                    USB_CLEANUP_TIMEOUT.as_secs().max(1).to_string(),
+                )
+                .body(body.boxed())
+                .unwrap()
+        } else {
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(body.boxed())
+                .unwrap()
+        }
+    }
+
     async fn service_request(
         verbose: bool,
-        usb: Option<Connection>,
+        usb: Connection,
         request: Request<hyper::body::Incoming>,
         handle: AsyncHandle,
     ) -> std::result::Result<Response<ResponseBody>, Infallible> {
-        let Some(usb) = usb else {
-            let body = Empty::<Bytes>::new().map_err(|e| match e {});
-            return Ok(Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(body.boxed())
-                .unwrap());
-        };
-
         handle_request(verbose, usb, request, handle)
             .await
             .or_else(|err| {
@@ -230,16 +252,13 @@ impl Bridge {
                                 req.headers_mut().remove(AUTH_TOKEN_HEADER);
                             }
 
-                            // We would normally want to extract usb_conn and return early if it's an
-                            // error, but that doesn't work here because we can't match the return type
-                            // of Bridge::service_request.  Instead, convert to an Option and handle a
-                            // missing value in service_request.
-                            let usb_conn = thread_usb
-                                .get_connection()
-                                .inspect_err(|err| {
+                            let usb_conn = match thread_usb.get_connection() {
+                                Ok(conn) => conn,
+                                Err(err) => {
                                     error!("Getting USB connection failed: {}", err);
-                                })
-                                .ok();
+                                    return Ok(Bridge::connection_error_response(&err));
+                                }
+                            };
 
                             Bridge::service_request(verbose, usb_conn, req, async_handle).await
                         }
@@ -318,5 +337,64 @@ mod tests {
             b"0123456789abcdef0123456789abcdef_extra1",
             b"0123456789abcdef0123456789abcdef_extra2",
         ));
+    }
+
+    #[test]
+    fn busy_errors_return_service_unavailable() {
+        let expected_retry = USB_CLEANUP_TIMEOUT.as_secs().max(1).to_string();
+        let busy_errors = [
+            Error::ClaimInterface(0, rusb::Error::Busy),
+            Error::ClaimInterface(1, rusb::Error::Timeout),
+            Error::SetActiveConfig(rusb::Error::Busy),
+            Error::SetActiveConfig(rusb::Error::Timeout),
+            Error::SetAlternateSetting(0, rusb::Error::Busy),
+            Error::SetAlternateSetting(2, rusb::Error::Timeout),
+            Error::DetachDrivers(0, rusb::Error::Busy),
+            Error::DetachDrivers(3, rusb::Error::Timeout),
+        ];
+
+        for err in &busy_errors {
+            let response = Bridge::connection_error_response(err);
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "expected 503 for {err:?}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_retry.as_str()),
+                "expected Retry-After for {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_busy_errors_return_internal_server_error() {
+        let other_errors = [
+            Error::ClaimInterface(0, rusb::Error::NoDevice),
+            Error::ClaimInterface(0, rusb::Error::Access),
+            Error::SetActiveConfig(rusb::Error::Io),
+            Error::SetAlternateSetting(0, rusb::Error::Pipe),
+            Error::DetachDrivers(0, rusb::Error::NotFound),
+            Error::ReadConfigDescriptor(rusb::Error::Busy),
+            Error::ReadConfigDescriptor(rusb::Error::Timeout),
+            Error::NotIppUsb,
+        ];
+
+        for err in &other_errors {
+            let response = Bridge::connection_error_response(err);
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "expected 500 for {err:?}"
+            );
+            assert!(
+                !response.headers().contains_key(RETRY_AFTER),
+                "unexpected Retry-After for {err:?}"
+            );
+        }
     }
 }
