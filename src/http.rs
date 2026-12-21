@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::AUTH_TOKEN_HEADER;
+
 use std::fmt;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::pin::Pin;
@@ -193,6 +195,7 @@ where
 
 fn is_end_to_end(header: &HeaderName) -> bool {
     let keep_alive = HeaderName::from_bytes(b"Keep-Alive").unwrap();
+    let auth_token = HeaderName::from_bytes(AUTH_TOKEN_HEADER.as_bytes()).unwrap();
     !matches!(
         header,
         &header::CONNECTION
@@ -204,6 +207,7 @@ fn is_end_to_end(header: &HeaderName) -> bool {
             | &header::TRANSFER_ENCODING
             | &header::UPGRADE
     ) && header != keep_alive
+        && header != auth_token
 }
 
 fn supports_request_body(method: &Method) -> bool {
@@ -826,6 +830,9 @@ Content-Type: text/plain\r
         assert!(!is_end_to_end(&header));
 
         let header = HeaderName::from_bytes(b"Transfer-Encoding").unwrap();
+        assert!(!is_end_to_end(&header));
+
+        let header = HeaderName::from_bytes(AUTH_TOKEN_HEADER.as_bytes()).unwrap();
         assert!(!is_end_to_end(&header));
 
         // Special case since Expect is normally end-to-end.

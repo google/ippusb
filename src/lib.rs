@@ -68,7 +68,7 @@ mod error;
 mod http;
 mod io_adapters;
 
-pub use crate::bridge::{Bridge, ShutdownReason};
+pub use crate::bridge::{Bridge, ShutdownReason, AUTH_TOKEN_HEADER};
 pub use crate::device::Device;
 pub use crate::device_info::device_supports_ippusb;
 pub use crate::error::Error;

@@ -3,15 +3,16 @@
 // found in the LICENSE file.
 
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper::http::StatusCode;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Request, Response};
+use hyper::{HeaderMap, Request, Response};
 use hyper_util::rt::TokioIo;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle as AsyncHandle;
 use tokio::sync::mpsc;
@@ -19,6 +20,31 @@ use tokio::sync::mpsc;
 use crate::device::{Connection, Device};
 use crate::error::Error;
 use crate::http::{handle_request, ResponseBody};
+
+/// HTTP header name used to carry the per-interface authorization token.
+pub const AUTH_TOKEN_HEADER: &str = "X-IppUsb-Auth-Token";
+
+/// The first parameter is being verified, the second parameter is the expected (secret) value.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    const MIN_CMP_LEN: usize = 32;
+    let cmp_len = a.len().max(MIN_CMP_LEN);
+    let mut diff: usize = 0;
+    for i in 0..cmp_len {
+        let byte_a = a.get(i).copied().unwrap_or(0);
+        let byte_b = b.get(i).copied().unwrap_or(0);
+        diff |= std::hint::black_box((byte_a ^ byte_b) as usize);
+    }
+    diff |= std::hint::black_box(a.len() ^ b.len());
+    diff == 0
+}
+
+fn verify_auth_token(headers: &HeaderMap, expected: &str) -> bool {
+    let mut values = headers.get_all(AUTH_TOKEN_HEADER).iter();
+    match (values.next(), values.next()) {
+        (Some(val), None) => constant_time_eq(val.as_bytes(), expected.as_bytes()),
+        _ => false,
+    }
+}
 
 /// Reason for shutting down the proxy.
 ///
@@ -50,6 +76,7 @@ pub struct Bridge {
     listener: TcpListener,
     usb: Device,
     handle: AsyncHandle,
+    auth_token: Option<Arc<str>>,
 }
 
 impl Bridge {
@@ -76,7 +103,18 @@ impl Bridge {
             listener,
             usb,
             handle,
+            auth_token: None,
         }
+    }
+
+    /// Require all incoming HTTP requests to include `AUTH_TOKEN_HEADER` matching `token`.
+    ///
+    /// Requests without a matching token are rejected with `403 Forbidden` and are not forwarded
+    /// to the USB device. The header is stripped before forwarding authorized requests. Empty token
+    /// is also a valid token.
+    pub fn with_auth_token(mut self, token: impl AsRef<str>) -> Self {
+        self.auth_token = Some(Arc::from(token.as_ref()));
+        self
     }
 
     /// Run the HTTP proxy loop.
@@ -158,6 +196,7 @@ impl Bridge {
         self.num_clients += 1;
         let client_num = self.num_clients;
         let async_handle = self.handle.clone();
+        let auth_token = self.auth_token.clone();
 
         self.handle.spawn(async move {
             if verbose {
@@ -169,19 +208,41 @@ impl Bridge {
                 .keep_alive(false)
                 .serve_connection(
                     TokioIo::new(stream),
-                    service_fn(move |req: Request<hyper::body::Incoming>| {
-                        // We would normally want to extract usb_conn and return early if it's an
-                        // error, but that doesn't work here because we can't match the return type
-                        // of Bridge::service_request.  Instead, convert to an Option and handle a
-                        // missing value in service_request.
-                        let usb_conn = thread_usb
-                            .get_connection()
-                            .inspect_err(|err| {
-                                error!("Getting USB connection failed: {}", err);
-                            })
-                            .ok();
+                    service_fn(move |mut req: Request<hyper::body::Incoming>| {
+                        let auth_token = auth_token.clone();
+                        let thread_usb = thread_usb.clone();
+                        let async_handle = async_handle.clone();
+                        async move {
+                            if let Some(expected) = auth_token.as_deref() {
+                                if !verify_auth_token(req.headers(), expected) {
+                                    warn!(
+                                        "Rejecting unauthorized request: {} {}",
+                                        req.method(),
+                                        req.uri()
+                                    );
+                                    let body = Empty::<Bytes>::new().map_err(|e| match e {});
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::FORBIDDEN)
+                                        .header(hyper::header::CONNECTION, "close")
+                                        .body(body.boxed())
+                                        .unwrap());
+                                }
+                                req.headers_mut().remove(AUTH_TOKEN_HEADER);
+                            }
 
-                        Bridge::service_request(verbose, usb_conn, req, async_handle.clone())
+                            // We would normally want to extract usb_conn and return early if it's an
+                            // error, but that doesn't work here because we can't match the return type
+                            // of Bridge::service_request.  Instead, convert to an Option and handle a
+                            // missing value in service_request.
+                            let usb_conn = thread_usb
+                                .get_connection()
+                                .inspect_err(|err| {
+                                    error!("Getting USB connection failed: {}", err);
+                                })
+                                .ok();
+
+                            Bridge::service_request(verbose, usb_conn, req, async_handle).await
+                        }
                     }),
                 )
                 .await
@@ -193,5 +254,69 @@ impl Bridge {
             }
             Ok::<(), Error>(())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::header::{HeaderName, HeaderValue};
+
+    #[test]
+    fn verify_auth_token_accepts_matching_token() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-ippusb-auth-token"),
+            HeaderValue::from_static("secret-token-123"),
+        );
+        assert!(verify_auth_token(&headers, "secret-token-123"));
+    }
+
+    #[test]
+    fn verify_auth_token_rejects_missing_or_wrong_token() {
+        let headers = HeaderMap::new();
+        assert!(!verify_auth_token(&headers, "secret-token-123"));
+
+        let mut wrong_headers = HeaderMap::new();
+        wrong_headers.insert(
+            HeaderName::from_static("x-ippusb-auth-token"),
+            HeaderValue::from_static("wrong-token"),
+        );
+        assert!(!verify_auth_token(&wrong_headers, "secret-token-123"));
+    }
+
+    #[test]
+    fn verify_auth_token_rejects_duplicate_headers() {
+        let mut headers = HeaderMap::new();
+        let name = HeaderName::from_static("x-ippusb-auth-token");
+        headers.append(name.clone(), HeaderValue::from_static("secret-token-123"));
+        headers.append(name, HeaderValue::from_static("secret-token-123"));
+        assert!(!verify_auth_token(&headers, "secret-token-123"));
+    }
+
+    #[test]
+    fn verify_auth_token_works_for_empty_token() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-ippusb-auth-token"),
+            HeaderValue::from_static(""),
+        );
+        assert!(verify_auth_token(&headers, ""));
+    }
+
+    #[test]
+    fn constant_time_eq_handles_padding_lengths_and_long_tokens() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"\0", b""));
+        assert!(!constant_time_eq(b"abc", b"abc\0"));
+        assert!(!constant_time_eq(b"short", b"0123456789abcdef0123456789abcdef"));
+        assert!(constant_time_eq(
+            b"0123456789abcdef0123456789abcdef_extra",
+            b"0123456789abcdef0123456789abcdef_extra",
+        ));
+        assert!(!constant_time_eq(
+            b"0123456789abcdef0123456789abcdef_extra1",
+            b"0123456789abcdef0123456789abcdef_extra2",
+        ));
     }
 }
