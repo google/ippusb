@@ -98,12 +98,22 @@ impl ClaimedInterface {
         self.handle
             .claim_interface(self.descriptor.interface_number)
             .map_err(|e| Error::ClaimInterface(self.descriptor.interface_number, e))?;
-        self.handle
-            .set_alternate_setting(
+        if let Err(e) = self.handle.set_alternate_setting(
+            self.descriptor.interface_number,
+            self.descriptor.alternate_setting,
+        ) {
+            if let Err(release_err) = self.release() {
+                error!(
+                    "Failed to release interface {} after alternate setting failure: {}",
+                    self.descriptor.interface_number, release_err
+                );
+            }
+            return Err(Error::SetAlternateSetting(
                 self.descriptor.interface_number,
-                self.descriptor.alternate_setting,
-            )
-            .map_err(|e| Error::SetAlternateSetting(self.descriptor.interface_number, e))
+                e,
+            ));
+        }
+        Ok(())
     }
 
     /// Send a USB release for our interface.
@@ -170,38 +180,69 @@ impl InterfaceManagerState {
             set_device_config(self.handle.as_ref(), self.usb_config)?;
         }
 
-        let mut heap = BinaryHeap::with_capacity(self.interfaces.len());
-        let mut res = Ok(());
-        for mut interface in self.interfaces.drain() {
-            if let Err(e) = interface.claim() {
-                // We don't bother to free any successfully claimed interfaces because
-                // it's not an error to try to claim them again when the next connection
-                // arrives.
-                error!(
-                    "Failed to reclaim interface {}: {}",
-                    interface.descriptor.interface_number, e
-                );
-                res = res.and(Err(e));
-            }
-            // Every interface goes back into the heap regardless of success.
-            heap.push(interface);
-        }
-        self.interfaces = heap;
-        res
+        claim_interfaces(
+            &mut self.interfaces,
+            ClaimedInterface::claim,
+            ClaimedInterface::release,
+        )
     }
 
-    /// Call release on all interfaces.  Return Ok if all calls succeeded, or the first Err if any
-    /// call failed.
+    /// Call release on all interfaces in descending interface order.  Return Ok if all calls
+    /// succeeded, or the first Err if any call failed.
     fn release_all(&mut self) -> Result<()> {
-        let mut res = Ok(());
-        let mut heap = BinaryHeap::with_capacity(self.interfaces.len());
-        for mut interface in self.interfaces.drain() {
-            res = res.and(interface.release());
-            heap.push(interface);
-        }
-        self.interfaces = heap;
-        res
+        release_interfaces(&mut self.interfaces, ClaimedInterface::release)
     }
+}
+
+fn claim_interfaces<T: Ord>(
+    interfaces: &mut BinaryHeap<T>,
+    mut claim: impl FnMut(&mut T) -> Result<()>,
+    mut release: impl FnMut(&mut T) -> Result<()>,
+) -> Result<()> {
+    let mut claimed = Vec::with_capacity(interfaces.len());
+    // Claim in ascending interface order so competing ippusb instances contend on the
+    // lowest-numbered interface first.
+    while let Some(mut interface) = interfaces.pop() {
+        match claim(&mut interface) {
+            Ok(()) => claimed.push(interface),
+            Err(e) => {
+                error!("Failed to reclaim interface: {}", e);
+                interfaces.push(interface);
+                // Release any interfaces claimed during this attempt in reverse order so the
+                // lowest-numbered interface is freed last and nothing is left held on failure.
+                for mut claimed_iface in claimed.into_iter().rev() {
+                    if let Err(release_err) = release(&mut claimed_iface) {
+                        error!(
+                            "Failed to release partially claimed interface: {}",
+                            release_err
+                        );
+                    }
+                    interfaces.push(claimed_iface);
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    interfaces.extend(claimed);
+    Ok(())
+}
+
+fn release_interfaces<T: Ord>(
+    interfaces: &mut BinaryHeap<T>,
+    mut release: impl FnMut(&mut T) -> Result<()>,
+) -> Result<()> {
+    let mut ascending = Vec::with_capacity(interfaces.len());
+    while let Some(interface) = interfaces.pop() {
+        ascending.push(interface);
+    }
+
+    let mut res = Ok(());
+    for mut interface in ascending.into_iter().rev() {
+        res = res.and(release(&mut interface));
+        interfaces.push(interface);
+    }
+    res
 }
 
 /// CleanupGuard represents the cleanup thread started by InterfaceManager.  When it is dropped,
@@ -246,19 +287,18 @@ impl InterfaceManager {
     fn new(
         handle: Arc<rusb::DeviceHandle<Context>>,
         usb_config: u8,
-        mut interfaces: Vec<ClaimedInterface>,
+        interfaces: Vec<ClaimedInterface>,
     ) -> Self {
-        let mut heap: BinaryHeap<ClaimedInterface> = BinaryHeap::with_capacity(interfaces.len());
-        for mut interface in interfaces.drain(..) {
-            interface.release().unwrap_or_else(|e| {
+        let mut heap = BinaryHeap::from(interfaces);
+        let _ = release_interfaces(&mut heap, |interface| {
+            if let Err(e) = interface.release() {
                 error!(
                     "Failed to release interface {}: {}",
                     interface.descriptor.interface_number, e
                 );
-            });
-            // Every interface goes into the heap regardless of success.
-            heap.push(interface);
-        }
+            }
+            Ok(())
+        });
         Self {
             interface_available: Arc::new(Condvar::new()),
             state: Arc::new(Mutex::new(InterfaceManagerState {
@@ -648,5 +688,186 @@ impl Read for Connection {
             );
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::cmp::Reverse;
+
+    use super::*;
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum Op {
+        Claim(u8),
+        Release(u8),
+    }
+
+    fn drain_numbers(heap: &mut BinaryHeap<Reverse<u8>>) -> Vec<u8> {
+        let mut numbers = Vec::with_capacity(heap.len());
+        while let Some(Reverse(n)) = heap.pop() {
+            numbers.push(n);
+        }
+        numbers
+    }
+
+    #[test]
+    fn claim_interfaces_ascending_order() {
+        let ops = RefCell::new(Vec::new());
+        let mut heap = BinaryHeap::from([Reverse(2), Reverse(0), Reverse(1)]);
+
+        claim_interfaces(
+            &mut heap,
+            |Reverse(n)| {
+                ops.borrow_mut().push(Op::Claim(*n));
+                Ok(())
+            },
+            |Reverse(n)| {
+                ops.borrow_mut().push(Op::Release(*n));
+                Ok(())
+            },
+        )
+        .expect("claim_interfaces should succeed");
+
+        assert_eq!(
+            *ops.borrow(),
+            vec![Op::Claim(0), Op::Claim(1), Op::Claim(2)]
+        );
+        assert_eq!(drain_numbers(&mut heap), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn claim_interfaces_partial_failure_releases_in_reverse_order() {
+        let ops = RefCell::new(Vec::new());
+        let mut heap = BinaryHeap::from([Reverse(3), Reverse(0), Reverse(2), Reverse(1)]);
+
+        let err = claim_interfaces(
+            &mut heap,
+            |Reverse(n)| {
+                ops.borrow_mut().push(Op::Claim(*n));
+                if *n == 2 {
+                    Err(Error::ClaimInterface(*n, rusb::Error::Busy))
+                } else {
+                    Ok(())
+                }
+            },
+            |Reverse(n)| {
+                ops.borrow_mut().push(Op::Release(*n));
+                Ok(())
+            },
+        )
+        .expect_err("claim_interfaces should fail");
+
+        assert!(matches!(err, Error::ClaimInterface(2, rusb::Error::Busy)));
+        assert_eq!(
+            *ops.borrow(),
+            vec![
+                Op::Claim(0),
+                Op::Claim(1),
+                Op::Claim(2),
+                Op::Release(1),
+                Op::Release(0),
+            ]
+        );
+        assert_eq!(drain_numbers(&mut heap), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn claim_interfaces_first_failure_does_not_release() {
+        let ops = RefCell::new(Vec::new());
+        let mut heap = BinaryHeap::from([Reverse(0), Reverse(1), Reverse(2)]);
+
+        let err = claim_interfaces(
+            &mut heap,
+            |Reverse(n)| {
+                ops.borrow_mut().push(Op::Claim(*n));
+                Err(Error::ClaimInterface(*n, rusb::Error::Busy))
+            },
+            |Reverse(n)| {
+                ops.borrow_mut().push(Op::Release(*n));
+                Ok(())
+            },
+        )
+        .expect_err("claim_interfaces should fail");
+
+        assert!(matches!(err, Error::ClaimInterface(0, rusb::Error::Busy)));
+        assert_eq!(*ops.borrow(), vec![Op::Claim(0)]);
+        assert_eq!(drain_numbers(&mut heap), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn claim_interfaces_rollback_continues_on_release_error() {
+        let ops = RefCell::new(Vec::new());
+        let mut heap = BinaryHeap::from([Reverse(0), Reverse(1), Reverse(2)]);
+
+        let err = claim_interfaces(
+            &mut heap,
+            |Reverse(n)| {
+                ops.borrow_mut().push(Op::Claim(*n));
+                if *n == 2 {
+                    Err(Error::ClaimInterface(*n, rusb::Error::Busy))
+                } else {
+                    Ok(())
+                }
+            },
+            |Reverse(n)| {
+                ops.borrow_mut().push(Op::Release(*n));
+                if *n == 1 {
+                    Err(Error::ReleaseInterface(*n, rusb::Error::Io))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("claim_interfaces should fail");
+
+        assert!(matches!(err, Error::ClaimInterface(2, rusb::Error::Busy)));
+        assert_eq!(
+            *ops.borrow(),
+            vec![
+                Op::Claim(0),
+                Op::Claim(1),
+                Op::Claim(2),
+                Op::Release(1),
+                Op::Release(0),
+            ]
+        );
+        assert_eq!(drain_numbers(&mut heap), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn release_interfaces_descending_order() {
+        let mut ops = Vec::new();
+        let mut heap = BinaryHeap::from([Reverse(1), Reverse(2), Reverse(0)]);
+
+        release_interfaces(&mut heap, |Reverse(n)| {
+            ops.push(Op::Release(*n));
+            Ok(())
+        })
+        .expect("release_interfaces should succeed");
+
+        assert_eq!(ops, vec![Op::Release(2), Op::Release(1), Op::Release(0)]);
+        assert_eq!(drain_numbers(&mut heap), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn release_interfaces_returns_first_error_and_releases_all() {
+        let mut ops = Vec::new();
+        let mut heap = BinaryHeap::from([Reverse(0), Reverse(1), Reverse(2)]);
+
+        let err = release_interfaces(&mut heap, |Reverse(n)| {
+            ops.push(Op::Release(*n));
+            match *n {
+                2 => Err(Error::ReleaseInterface(*n, rusb::Error::Io)),
+                0 => Err(Error::ReleaseInterface(*n, rusb::Error::NoDevice)),
+                _ => Ok(()),
+            }
+        })
+        .expect_err("release_interfaces should fail");
+
+        assert!(matches!(err, Error::ReleaseInterface(2, rusb::Error::Io)));
+        assert_eq!(ops, vec![Op::Release(2), Op::Release(1), Op::Release(0)]);
+        assert_eq!(drain_numbers(&mut heap), vec![0, 1, 2]);
     }
 }
