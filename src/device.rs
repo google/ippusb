@@ -425,9 +425,7 @@ impl InterfaceManager {
         if let Some(handle) = cleanup_thread {
             let tid = handle.thread().id();
             handle.join().map_err(|_| {
-                Error::CleanupThread(io::Error::other(
-                    "Failed to join cleanup thread",
-                ))
+                Error::CleanupThread(io::Error::other("Failed to join cleanup thread"))
             })?;
             trace!("Cleanup thread {:?} exited", tid);
         }

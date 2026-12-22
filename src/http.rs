@@ -581,15 +581,13 @@ pub(crate) async fn handle_request(
     debug!("* Forwarding printer response body");
     let (tx, rx) = mpsc::channel::<BodyFrameResult>(2);
     let body = ResponseBodyStream { rx }.boxed();
-    handle.spawn_blocking(
-        move || match copy_response_body(response_reader, &tx) {
-            Ok(num) => debug!("Copied {} bytes of response body", num),
-            Err(err) => {
-                error!("Failed to copy response body: {}", err);
-                let _ = tx.blocking_send(Err(err));
-            }
-        },
-    );
+    handle.spawn_blocking(move || match copy_response_body(response_reader, &tx) {
+        Ok(num) => debug!("Copied {} bytes of response body", num),
+        Err(err) => {
+            error!("Failed to copy response body: {}", err);
+            let _ = tx.blocking_send(Err(err));
+        }
+    });
     builder.body(body).map_err(Error::WriteResponseBody)
 }
 
@@ -842,7 +840,9 @@ Content-Type: text/plain\r
 
     #[test]
     fn extract_content_type() {
-        let request = hyper::Request::builder().body(Empty::<Bytes>::new()).unwrap();
+        let request = hyper::Request::builder()
+            .body(Empty::<Bytes>::new())
+            .unwrap();
         assert!(content_type(&request).is_none());
 
         let request = hyper::Request::builder()
@@ -907,9 +907,7 @@ Content-Type: text/plain\r
             .expect("failed to copy body");
         assert_eq!(len, 0);
 
-        let bytes = bytes_task
-            .await
-            .expect("failed to join to_bytes task");
+        let bytes = bytes_task.await.expect("failed to join to_bytes task");
         assert_eq!(bytes, b""[..]);
     }
 
@@ -941,9 +939,7 @@ Content-Type: text/plain\r
             .expect("failed to copy body");
         assert_eq!(len, 8);
 
-        let bytes = bytes_task
-            .await
-            .expect("failed to join to_bytes task");
+        let bytes = bytes_task.await.expect("failed to join to_bytes task");
         assert_eq!(bytes, b"testbody"[..]);
     }
 
@@ -984,9 +980,7 @@ body\r
             .expect("failed to copy body");
         assert_eq!(len, 8);
 
-        let bytes = bytes_task
-            .await
-            .expect("failed to join to_bytes task");
+        let bytes = bytes_task.await.expect("failed to join to_bytes task");
         assert_eq!(bytes, b"testbody"[..]);
     }
 
