@@ -65,6 +65,23 @@ async fn serve(verbose: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Authorization
+
+By default, anybody who can connect to the listening socket can communicate with
+the printer.  If this is a socket on localhost, this generally includes any
+process on the local system.  This means that a process that normally wouldn't
+have permission to access the USB device directly may still be able to send
+arbitrary requests to the printer.  Network printers already deal with this by
+requiring encryption and/or authentication, but authentication is normally
+disabled for requests coming over IPP-USB.
+
+If you have control over the apps that are expected to use the bridge, you can
+mitigate this by calling `with_auth_token("random-long-token")` on `Bridge`
+before calling `run()`.  In this mode, every request must contain a
+`X-IppUsb-Auth-Token` header containing a matching token.  Requests without the
+token will be rejected with HTTP 403.  Getting the token to the client app(s)
+must be handled with some out-of-band mechanism.
+
 ## Related Projects
 
 For a complete application that integrates the IPP-USB proxy, see
