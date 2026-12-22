@@ -861,7 +861,10 @@ Content-Type: text/plain\r
     #[test]
     fn body_length_nonascii_header() {
         let mut headers = HeaderMap::with_capacity(1);
-        headers.insert(header::CONTENT_LENGTH, "\u{80}".parse().unwrap());
+        headers.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_bytes(b"\x80").unwrap(),
+        );
         assert!(request_body_length(&headers).is_none());
     }
 
