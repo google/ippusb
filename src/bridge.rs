@@ -328,7 +328,10 @@ mod tests {
         assert!(constant_time_eq(b"", b""));
         assert!(!constant_time_eq(b"\0", b""));
         assert!(!constant_time_eq(b"abc", b"abc\0"));
-        assert!(!constant_time_eq(b"short", b"0123456789abcdef0123456789abcdef"));
+        assert!(!constant_time_eq(
+            b"short",
+            b"0123456789abcdef0123456789abcdef"
+        ));
         assert!(constant_time_eq(
             b"0123456789abcdef0123456789abcdef_extra",
             b"0123456789abcdef0123456789abcdef_extra",
